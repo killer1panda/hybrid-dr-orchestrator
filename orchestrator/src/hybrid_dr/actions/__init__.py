@@ -10,6 +10,7 @@ from ..interfaces import ActionProvider, AuditLogger
 from .ansible import AnsibleAction
 from .dns import DnsAction
 from .fencing import FencingAction
+from .notification import SNSNotificationAction
 from .runner import SubprocessRunner
 from .terraform import TerraformAction
 from .terraform_runner import TerraformExecutionResult, TerraformRunner
@@ -38,24 +39,32 @@ class CompositeActionProvider(ActionProvider):
             config=config, repo_root=repo_root, runner=self.runner, audit=audit
         )
         self.dns = DnsAction(config=config, audit=audit, route53_client=route53_client)
+        self.notifier = SNSNotificationAction(dry_run=config.dry_run)
 
     def execute_fencing(self) -> bool:
+        self.notifier.notify_transition("FAILOVER_INITIATED", "IDLE", "FENCING")
         return self.fencing.execute()
 
     def execute_provisioning(self) -> bool:
+        self.notifier.notify_transition("PROVISIONING_STARTED", "FENCING", "PROVISIONING")
         ok_tf = self.terraform.provision()
         if not ok_tf:
             return False
         return self.ansible.configure()
 
     def execute_restore(self) -> bool:
+        self.notifier.notify_transition("DATABASE_RESTORE", "PROVISIONING", "RESTORING")
         return self.ansible.restore_database()
 
     def execute_smoke_tests(self) -> bool:
+        self.notifier.notify_transition("SMOKE_TESTING", "RESTORING", "TESTING")
         return self.ansible.smoke_test()
 
     def execute_dns_cutover(self) -> bool:
-        return self.dns.cutover()
+        ok = self.dns.cutover()
+        if ok:
+            self.notifier.notify_transition("CUTOVER_COMPLETED", "TESTING", "COMPLETED")
+        return ok
 
 
 __all__ = [
@@ -66,5 +75,7 @@ __all__ = [
     "TerraformExecutionResult",
     "AnsibleAction",
     "DnsAction",
+    "SNSNotificationAction",
     "CompositeActionProvider",
 ]
+

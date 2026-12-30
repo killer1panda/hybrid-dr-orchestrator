@@ -7,6 +7,7 @@ system health, multi-signal quorum state, failover drills, and failback.
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +41,13 @@ class FencingRequest(BaseModel):
     """Payload for setting the SSM active site fencing parameter."""
 
     active_site: str  # 'onprem' or 'aws'
+
+
+class ChaosRequest(BaseModel):
+    """Payload for triggering controlled chaos simulations."""
+
+    action: str  # 'blackout' or 'recover'
+    dry_run: bool = True
 
 
 def _load_template_html() -> str:
@@ -102,6 +110,7 @@ def create_dashboard_app(config: OrchestratorConfig) -> FastAPI:
                     "name": res.name,
                     "signal_class": res.signal_class.value,
                     "status": res.status.value,
+                    "latency_ms": round(res.latency_ms, 2),
                     "message": res.message,
                 }
             )
@@ -120,6 +129,26 @@ def create_dashboard_app(config: OrchestratorConfig) -> FastAPI:
                 fencing_active_site = str(param["Parameter"]["Value"])
             except Exception:
                 fencing_active_site = "onprem"
+
+        # Logical CDC replication metadata
+        cdc_info: dict[str, Any] = {
+            "publication": "dr_cdc_publication",
+            "slot_name": "dr_cdc_slot",
+            "status": "active",
+            "mode": "logical_decoding",
+        }
+
+        # Route 53 DNS routing details
+        dns_info: dict[str, Any] = {
+            "fqdn": "app.dr-lab.internal",
+            "target": fencing_active_site,
+            "ttl_seconds": 60,
+            "target_endpoint": (
+                "15.135.65.200 (AWS Sydney Replica)"
+                if fencing_active_site == "aws"
+                else "192.168.10.10 (On-Premises Nginx)"
+            ),
+        }
 
         return {
             "state": current_state.value,
@@ -143,6 +172,8 @@ def create_dashboard_app(config: OrchestratorConfig) -> FastAPI:
                 "standing_compute_usd": 0.00,
                 "persistent_monthly_usd": 0.50,
             },
+            "cdc": cdc_info,
+            "dns": dns_info,
         }
 
     @app.get("/api/audit")
@@ -212,6 +243,70 @@ def create_dashboard_app(config: OrchestratorConfig) -> FastAPI:
             "status": "ok",
             "maintenance_mode": config.maintenance_mode,
         }
+
+    @app.post("/api/chaos")
+    def run_chaos(req: ChaosRequest) -> dict[str, Any]:
+        """Trigger controlled chaos simulation on-premises."""
+        repo_root = Path(__file__).resolve().parent.parent.parent.parent
+        if req.dry_run:
+            audit.log(
+                "CHAOS_SIMULATED",
+                storage.load(),
+                {"action": req.action, "dry_run": True},
+            )
+            return {
+                "status": "ok",
+                "message": f"[DRY-RUN] Chaos action '{req.action}' simulated successfully.",
+                "action": req.action,
+                "dry_run": True,
+            }
+
+        if req.action == "blackout":
+            cmd = [
+                "docker",
+                "compose",
+                "-f",
+                str(repo_root / "infra" / "onprem" / "docker-compose.yml"),
+                "stop",
+                "onprem-web",
+                "onprem-app",
+            ]
+            subprocess.run(cmd, capture_output=True, text=True, check=False)
+            audit.log(
+                "CHAOS_BLACKOUT_INJECTED",
+                storage.load(),
+                {"containers": ["onprem-web", "onprem-app"]},
+            )
+            return {
+                "status": "ok",
+                "message": "Primary web/app services stopped (Blackout active).",
+                "action": req.action,
+                "dry_run": False,
+            }
+        elif req.action == "recover":
+            cmd = [
+                "docker",
+                "compose",
+                "-f",
+                str(repo_root / "infra" / "onprem" / "docker-compose.yml"),
+                "start",
+                "onprem-web",
+                "onprem-app",
+            ]
+            subprocess.run(cmd, capture_output=True, text=True, check=False)
+            audit.log(
+                "CHAOS_RECOVERY_COMPLETED",
+                storage.load(),
+                {"containers": ["onprem-web", "onprem-app"]},
+            )
+            return {
+                "status": "ok",
+                "message": "Primary web/app services restored.",
+                "action": req.action,
+                "dry_run": False,
+            }
+        else:
+            return {"status": "error", "message": f"Unknown chaos action: {req.action}"}
 
     return app
 

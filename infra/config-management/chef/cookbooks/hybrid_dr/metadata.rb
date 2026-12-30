@@ -1,0 +1,8 @@
+name 'hybrid_dr'
+maintainer 'Saharsh Kumar (SAP ID: 500119028)'
+maintainer_email 'Saharsh.119028@stu.upes.ac.in'
+license 'Apache-2.0'
+description 'Configures and maintains Hybrid Cloud Disaster Recovery nodes'
+version '1.0.0'
+chef_version '>= 16.0'
+supports 'ubuntu', '>= 22.04'
